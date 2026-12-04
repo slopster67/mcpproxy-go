@@ -18,9 +18,10 @@ import (
 // wrapperEndpoints is the discovery context of one wrapper: the server
 // URL, its endpoint overrides and the AS metadata URL mcp-go will fetch.
 type wrapperEndpoints struct {
-	serverURL   string
-	overrides   discoveryOverrides
-	metadataURL string
+	discoveredIssuer string
+	serverURL        string
+	overrides        discoveryOverrides
+	metadataURL      string
 }
 
 // OAuthTransportWrapper wraps an HTTP RoundTripper to inject extra OAuth parameters
@@ -344,6 +345,9 @@ func (w *OAuthTransportWrapper) roundTripMetadata(req *http.Request) (*http.Resp
 	var body []byte
 	switch {
 	case err == nil:
+		if ep.discoveredIssuer != "" && strings.TrimSuffix(doc.meta.Issuer, "/") != strings.TrimSuffix(ep.discoveredIssuer, "/") {
+			return nil, errors.New("OAuth metadata issuer changed since discovery"), true
+		}
 		rewritten, ok := w.rewriteMetadata(doc.raw)
 		if !ok {
 			return nil, nil, false // not a JSON object: leave it to mcp-go untouched

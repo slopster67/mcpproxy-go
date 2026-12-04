@@ -31,31 +31,20 @@ func DiscoverAutomatic(env Env, server *config.ServerConfig, store storage.OAuth
 	source := config.CopyServerConfig(server)
 	source.OAuth = nil
 	ov := discoveryOverrides{}
-	metadataURL, doc := preflightMetadataURL(env, source, ov, logger)
+	// A configured metadata URL supplies the automatic field values. Discover
+	// the default URL separately for the metadata field's reset action.
+	metadataURL, doc := resolveMetadataSource(env, source, ov, logger)
 	automatic.AuthServerMetadataURL = metadataURL
-	// A metadata URL override selects the source for the other automatic fields;
-	// the metadata URL's own reset value still comes from upstream discovery.
-	if server.OAuth != nil && server.OAuth.AuthServerMetadataURL != "" {
-		selected := server.OAuth.AuthServerMetadataURL
-		var err error
-		doc, err = cachedASMetadataDoc(source.URL, ov, selected, func() ([]byte, error) { return httpFetchRaw(env, selected, 5*time.Second) })
-		if err != nil {
-			doc = nil
-		}
+	if configured := overridesFromConfig(server); configured.metadataURL != "" {
+		_, doc = resolveMetadataSource(env, server, configured, logger)
 	}
+
 	if doc != nil {
 		automatic.AuthorizationEndpoint = doc.meta.AuthorizationEndpoint
 		automatic.TokenEndpoint = doc.meta.TokenEndpoint
 		automatic.RegistrationEndpoint = doc.meta.RegistrationEndpoint
-		automatic.Scopes = append([]string(nil), doc.meta.ScopesSupported...)
 	}
-	result, err := cachedDiscover(makeDiscoveryKey("prm-scopes", source.URL, ov), source.URL, func() (prmScopeResult, error) { return preflightPRMScopes(env, source, ov, logger) })
-	if err == nil && len(result.scopes) > 0 {
-		automatic.Scopes = append([]string(nil), result.scopes...)
-		if doc != nil && containsString(doc.meta.ScopesSupported, "offline_access") && !containsString(automatic.Scopes, "offline_access") {
-			automatic.Scopes = append(automatic.Scopes, "offline_access")
-		}
-	}
+	automatic.Scopes = discoverScopes(env, source, ov, doc, logger)
 	automatic.ExtraParams = map[string]string{}
 	if resource := autoDetectResource(env, source, logger); resource != "" {
 		automatic.ExtraParams["resource"] = resource
@@ -83,4 +72,24 @@ func DiscoverAutomatic(env Env, server *config.ServerConfig, store storage.OAuth
 		return automatic, "No OAuth metadata discovered"
 	}
 	return automatic, ""
+}
+
+// discoverScopes prefers protected resource scopes, keeping offline_access
+// when the authorization server advertises it.
+func discoverScopes(env Env, server *config.ServerConfig, ov discoveryOverrides, doc *asMetadataDoc, logger *zap.Logger) []string {
+	var scopes []string
+	if doc != nil {
+		scopes = append(scopes, doc.meta.ScopesSupported...)
+	}
+	result, err := cachedDiscover(makeDiscoveryKey("prm-scopes", server.URL, ov), server.URL, func() (prmScopeResult, error) {
+		return preflightPRMScopes(env, server, ov, logger)
+	})
+	if err != nil || len(result.scopes) == 0 {
+		return scopes
+	}
+	resourceScopes := append([]string(nil), result.scopes...)
+	if containsString(scopes, "offline_access") && !containsString(resourceScopes, "offline_access") {
+		resourceScopes = append(resourceScopes, "offline_access")
+	}
+	return resourceScopes
 }
