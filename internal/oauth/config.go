@@ -732,12 +732,18 @@ func createOAuthConfigInternal(env Env, serverConfig *config.ServerConfig, stora
 	logger.Debug("Creating OAuth config for dynamic registration",
 		zap.String("server", serverConfig.Name))
 
-	automatic, _ := DiscoverAutomatic(env, serverConfig, storage, logger)
-	scopes := automatic.Scopes
+	ov := overridesFromConfig(serverConfig)
+	discoveryEnv := env
+	discoveryCtx, cancelDiscovery := context.WithTimeout(env.ctx(), 6*time.Second)
+	discoveryEnv.Ctx = discoveryCtx
+	authServerMetadataURL, asDoc := resolveMetadataSource(discoveryEnv, serverConfig, ov, logger)
+	var scopes []string
 	if serverConfig.OAuth != nil && len(serverConfig.OAuth.Scopes) > 0 {
 		scopes = append([]string(nil), serverConfig.OAuth.Scopes...)
+	} else {
+		scopes = discoverScopes(discoveryEnv, serverConfig, ov, asDoc, logger)
 	}
-	ov := overridesFromConfig(serverConfig)
+	cancelDiscovery()
 	// A static client_id in the server config is an operator-supplied credential.
 	// It is never obtained from — nor refreshable by — Dynamic Client Registration,
 	// so the DCR "clear and re-register" recovery paths below must never wipe it.
@@ -948,39 +954,6 @@ func createOAuthConfigInternal(env Env, serverConfig *config.ServerConfig, stora
 		zap.String("redirect_uri", redirectURI),
 		zap.Int("port", callbackServer.Port))
 
-	// Try to find a working metadata URL by validating multiple URL patterns
-	// Different servers use different URL formats:
-	// - Smithery: Uses separate domains (server.smithery.ai/x for MCP, auth.smithery.ai/x for OAuth)
-	//   OAuth metadata at: https://auth.smithery.ai/.well-known/oauth-authorization-server/googledrive
-	// - Cloudflare: Same domain for MCP and OAuth
-	//   OAuth metadata at: https://logs.mcp.cloudflare.com/.well-known/oauth-authorization-server
-	var authServerMetadataURL string
-	var asDoc *asMetadataDoc
-	switch {
-	case ov.metadataURL != "":
-		// An explicit auth_server_metadata_url replaces discovery.
-		authServerMetadataURL = ov.metadataURL
-		doc, err := cachedASMetadataDoc(serverConfig.URL, ov, ov.metadataURL, func() ([]byte, error) {
-			return httpFetchRaw(env, ov.metadataURL, 10*time.Second)
-		})
-		if err != nil {
-			logger.Warn("Configured oauth.auth_server_metadata_url could not be fetched",
-				zap.String("server", serverConfig.Name),
-				zap.String("metadata_url", logSafeURL(ov.metadataURL)),
-				logSafeErrorField(err))
-		} else {
-			asDoc = doc
-		}
-		logger.Info("Using configured OAuth metadata URL",
-			zap.String("server", serverConfig.Name),
-			zap.String("metadata_url", logSafeURL(ov.metadataURL)))
-	case serverConfig.URL != "":
-		authServerMetadataURL, asDoc = preflightMetadataURL(env, serverConfig, ov, logger)
-	default:
-		logger.Info("Skipping OAuth metadata URL - no server URL configured",
-			zap.String("server", serverConfig.Name))
-	}
-
 	// With any endpoint override mcp-go must always be given a metadata
 	// URL, otherwise it falls back to its in-memory /authorize, /token, /register
 	// defaults. The wrapper answers that URL (rewritten, or synthetic when unreachable).
@@ -1038,10 +1011,15 @@ func createOAuthConfigInternal(env Env, serverConfig *config.ServerConfig, stora
 	if asDoc != nil {
 		wrapper.learnEndpoints(asDoc.meta.AuthorizationEndpoint, asDoc.meta.TokenEndpoint)
 	}
+	var discoveredIssuer string
+	if asDoc != nil && ov.metadataURL == "" {
+		discoveredIssuer = asDoc.meta.Issuer
+	}
 	wrapper.SetEndpoints(wrapperEndpoints{
-		serverURL:   serverConfig.URL,
-		overrides:   ov,
-		metadataURL: authServerMetadataURL,
+		discoveredIssuer: discoveredIssuer,
+		serverURL:        serverConfig.URL,
+		overrides:        ov,
+		metadataURL:      authServerMetadataURL,
 	})
 	httpClient := &http.Client{
 		Transport:     wrapper,
@@ -1836,6 +1814,26 @@ type metadataPreflight struct {
 	doc *asMetadataDoc
 }
 
+// resolveMetadataSource selects the configured document or discovers one
+// from the protected resource.
+func resolveMetadataSource(env Env, server *config.ServerConfig, ov discoveryOverrides, logger *zap.Logger) (string, *asMetadataDoc) {
+	if ov.metadataURL == "" {
+		if server.URL == "" {
+			return "", nil
+		}
+		return preflightMetadataURL(env, server, ov, logger)
+	}
+	doc, err := cachedASMetadataDoc(server.URL, ov, ov.metadataURL, func() ([]byte, error) {
+		return httpFetchRaw(env, ov.metadataURL, 5*time.Second)
+	})
+	if err != nil {
+		logger.Debug("Configured OAuth metadata unavailable",
+			zap.String("metadata_url", logSafeURL(ov.metadataURL)),
+			logSafeErrorField(err))
+	}
+	return ov.metadataURL, doc
+}
+
 // preflightMetadataURL finds the working AS metadata URL (and its document) for
 // the configured server, once per cache key.
 func preflightMetadataURL(env Env, serverConfig *config.ServerConfig, ov discoveryOverrides, logger *zap.Logger) (string, *asMetadataDoc) {
@@ -1859,7 +1857,7 @@ func preflightMetadataURL(env Env, serverConfig *config.ServerConfig, ov discove
 		}
 
 		// Now find the working metadata URL using the auth server URL (or server URL as fallback)
-		workingURL, doc, err := findWorkingMetadataDoc(env, urlToUse, 10*time.Second)
+		workingURL, doc, err := findWorkingMetadataDoc(env, urlToUse, authServerURL, ov, 10*time.Second)
 		if err != nil {
 			logger.Warn("Could not find working OAuth metadata URL, will rely on auto-discovery",
 				zap.String("server", serverConfig.Name),

@@ -930,6 +930,39 @@ func (c *Client) isOAuthError(err error) bool {
 	return false
 }
 
+// validateOAuthHandlerMetadata checks the same effective document the handler
+// will use for registration, authorization and token exchange.
+func (c *Client) validateOAuthHandlerMetadata(ctx context.Context, handler *uptransport.OAuthHandler, metadataURL, correlationID string) error {
+	metadata, err := handler.GetServerMetadata(ctx)
+	errorType, errorCode := contracts.OAuthErrorMetadataMissing, contracts.OAuthCodeNoMetadata
+	message := "OAuth authorization server metadata not available"
+	found := err == nil
+	if found {
+		if metadata.Issuer != "" && metadata.AuthorizationEndpoint != "" && metadata.TokenEndpoint != "" {
+			return nil
+		}
+		errorType, errorCode = "oauth_metadata_invalid", "OAUTH_BAD_METADATA"
+		message = "OAuth metadata requires issuer, authorization_endpoint and token_endpoint"
+		err = errors.New(message)
+	}
+	return scrubbedFlowError(&contracts.OAuthFlowError{
+		ErrorType:     errorType,
+		ErrorCode:     errorCode,
+		ServerName:    c.config.Name,
+		CorrelationID: correlationID,
+		Message:       message,
+		Details: &contracts.OAuthErrorDetails{
+			ServerURL: c.logSafeURL(),
+			AuthorizationServerMetadata: &contracts.MetadataStatus{
+				Found:      found,
+				URLChecked: metadataURL,
+				Error:      oauth.LogSafeErrorText(err),
+			},
+		},
+		Suggestion: "Check the OAuth metadata URL and configured endpoints.",
+	})
+}
+
 // handleOAuthAuthorization handles the manual OAuth flow.
 func (c *Client) handleOAuthAuthorization(ctx context.Context, authErr error, oauthConfig *client.OAuthConfig, extraParams map[string]string) error {
 	// Stand down while the user is completing a manual sign-in for this server
@@ -962,63 +995,13 @@ func (c *Client) handleOAuthAuthorization(ctx context.Context, authErr error, oa
 	c.logger.Info("🔐 Starting manual OAuth authorization flow",
 		zap.String("server", c.config.Name))
 
-	// Pre-flight OAuth metadata validation
-	// Validate metadata BEFORE starting the full OAuth flow to fail fast with clear errors
-	if c.config.URL != "" {
-		_, validationErr := oauth.ValidateOAuthMetadataWithEnv(c.oauthEnv(ctx), c.config.URL, c.config.Name, 5*time.Second)
-		if validationErr != nil {
-			// Convert OAuthMetadataError to OAuthFlowError for consistent error handling
-			if metadataErr, ok := validationErr.(*oauth.OAuthMetadataError); ok {
-				c.logger.Warn("⚠️ OAuth metadata validation failed",
-					zap.String("server", c.config.Name),
-					zap.String("error_type", metadataErr.ErrorType),
-					zap.String("message", metadataErr.Message))
-
-				return scrubbedFlowError(&contracts.OAuthFlowError{
-					Success:    false,
-					ErrorType:  metadataErr.ErrorType,
-					ErrorCode:  metadataErr.ErrorCode,
-					ServerName: c.config.Name,
-					Message:    metadataErr.Message,
-					Details: &contracts.OAuthErrorDetails{
-						ServerURL: c.logSafeURL(),
-						ProtectedResourceMetadata: func() *contracts.MetadataStatus {
-							if metadataErr.Details.ProtectedResourceMetadata != nil {
-								return &contracts.MetadataStatus{
-									Found:                metadataErr.Details.ProtectedResourceMetadata.Found,
-									URLChecked:           metadataErr.Details.ProtectedResourceMetadata.URLChecked,
-									Error:                metadataErr.Details.ProtectedResourceMetadata.Error,
-									AuthorizationServers: metadataErr.Details.ProtectedResourceMetadata.AuthorizationServers,
-								}
-							}
-							return nil
-						}(),
-						AuthorizationServerMetadata: func() *contracts.MetadataStatus {
-							if metadataErr.Details.AuthorizationServerMetadata != nil {
-								return &contracts.MetadataStatus{
-									Found:      metadataErr.Details.AuthorizationServerMetadata.Found,
-									URLChecked: metadataErr.Details.AuthorizationServerMetadata.URLChecked,
-									Error:      metadataErr.Details.AuthorizationServerMetadata.Error,
-								}
-							}
-							return nil
-						}(),
-					},
-					Suggestion: metadataErr.Suggestion,
-					DebugHint:  fmt.Sprintf("Open the Logs tab for server %q.", c.config.Name),
-				})
-			}
-			// For non-metadata errors, log and continue (don't block OAuth flow)
-			c.logger.Debug("OAuth metadata validation returned non-metadata error, continuing with flow",
-				zap.String("server", c.config.Name),
-				logSafeErrorField(validationErr))
-		}
-	}
-
 	// Get the OAuth handler from the error (as shown in the example)
 	oauthHandler := client.GetOAuthHandler(authErr)
 	if oauthHandler == nil {
 		return fmt.Errorf("failed to get OAuth handler from error")
+	}
+	if err := c.validateOAuthHandlerMetadata(ctx, oauthHandler, oauthConfig.AuthServerMetadataURL, ""); err != nil {
+		return err
 	}
 
 	c.logger.Info("✅ OAuth handler obtained from error",
@@ -1352,41 +1335,13 @@ func (c *Client) handleOAuthAuthorizationWithResult(ctx context.Context, authErr
 		zap.String("server", c.config.Name),
 		zap.String("correlation_id", result.CorrelationID))
 
-	// Pre-flight OAuth metadata validation
-	if c.config.URL != "" {
-		_, validationErr := oauth.ValidateOAuthMetadataWithEnv(c.oauthEnv(ctx), c.config.URL, c.config.Name, 5*time.Second)
-		if validationErr != nil {
-			if metadataErr, ok := validationErr.(*oauth.OAuthMetadataError); ok {
-				c.logger.Warn("⚠️ OAuth metadata validation failed",
-					zap.String("server", c.config.Name),
-					zap.String("correlation_id", result.CorrelationID),
-					zap.String("error_type", metadataErr.ErrorType),
-					zap.String("message", metadataErr.Message))
-
-				return result, scrubbedFlowError(&contracts.OAuthFlowError{
-					Success:       false,
-					ErrorType:     metadataErr.ErrorType,
-					ErrorCode:     metadataErr.ErrorCode,
-					ServerName:    c.config.Name,
-					CorrelationID: result.CorrelationID,
-					Message:       metadataErr.Message,
-					Details: &contracts.OAuthErrorDetails{
-						ServerURL: c.logSafeURL(),
-					},
-					Suggestion: metadataErr.Suggestion,
-					DebugHint:  fmt.Sprintf("Open the Logs tab for server %q.", c.config.Name),
-				})
-			}
-			c.logger.Debug("OAuth metadata validation returned non-metadata error, continuing with flow",
-				zap.String("server", c.config.Name),
-				logSafeErrorField(validationErr))
-		}
-	}
-
 	// Get the OAuth handler from the error
 	oauthHandler := client.GetOAuthHandler(authErr)
 	if oauthHandler == nil {
 		return result, fmt.Errorf("failed to get OAuth handler from error")
+	}
+	if err := c.validateOAuthHandlerMetadata(ctx, oauthHandler, oauthConfig.AuthServerMetadataURL, result.CorrelationID); err != nil {
+		return result, err
 	}
 
 	// Generate PKCE code verifier and challenge
@@ -1901,28 +1856,6 @@ func (c *Client) StartOAuthFlowQuick(ctx context.Context) (*OAuthStartResult, er
 		return result, wrapOAuthConfigError(oauthConfigErr)
 	}
 
-	// Pre-flight OAuth metadata validation
-	if c.config.URL != "" {
-		_, validationErr := oauth.ValidateOAuthMetadataWithEnv(c.oauthEnv(ctx), c.config.URL, c.config.Name, 5*time.Second)
-		if validationErr != nil {
-			if metadataErr, ok := validationErr.(*oauth.OAuthMetadataError); ok {
-				c.logger.Warn("⚠️ OAuth metadata validation failed",
-					zap.String("server", c.config.Name),
-					zap.String("correlation_id", result.CorrelationID),
-					zap.String("error_type", metadataErr.ErrorType))
-				return result, scrubbedFlowError(&contracts.OAuthFlowError{
-					Success:       false,
-					ErrorType:     metadataErr.ErrorType,
-					ErrorCode:     metadataErr.ErrorCode,
-					ServerName:    c.config.Name,
-					CorrelationID: result.CorrelationID,
-					Message:       metadataErr.Message,
-					Suggestion:    metadataErr.Suggestion,
-				})
-			}
-		}
-	}
-
 	// Get authorization URL - this is the key synchronous operation
 	authURL, oauthHandler, codeVerifier, state, err := c.getAuthorizationURLQuick(ctx, oauthConfig, extraParams, result.CorrelationID)
 	if err != nil {
@@ -2056,6 +1989,9 @@ func (c *Client) getAuthorizationURLQuick(ctx context.Context, oauthConfig *clie
 	oauthHandler := client.GetOAuthHandler(err)
 	if oauthHandler == nil {
 		return "", nil, "", "", fmt.Errorf("failed to get OAuth handler from error")
+	}
+	if err := c.validateOAuthHandlerMetadata(ctx, oauthHandler, oauthConfig.AuthServerMetadataURL, correlationID); err != nil {
+		return "", nil, "", "", err
 	}
 
 	// Generate PKCE code verifier and challenge
